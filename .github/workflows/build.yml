@@ -11,6 +11,11 @@ on:
           - both
           - '25.12'
           - '24.10'
+      notes:
+        description: '本次更新的补充说明（可选，会排在 Release 说明最前面）'
+        type: string
+        required: false
+        default: ''
   push:
     branches:
       - main
@@ -313,14 +318,61 @@ jobs:
           echo "tag=v${ver}-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
           echo "本次发布版本: $ver"
 
+      - name: Collect changes since previous release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          TAG="${{ steps.ver.outputs.tag }}"
+          : > /tmp/changes.md
+
+          # 上一个 release（排除本次要发布的 tag）
+          gh release list --repo "$REPO" --limit 20 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[].tagName' > /tmp/tags.txt || true
+          PREV="$(grep -vx "$TAG" /tmp/tags.txt | head -n1 || true)"
+          if [ -z "$PREV" ]; then
+            echo "::notice::没有上一版本可比较，跳过变更汇总"
+            exit 0
+          fi
+          echo "上一版本: $PREV"
+
+          # 用 compare API 取“上一版本..本次提交”的提交列表（本 job 无 checkout）
+          gh api "repos/$REPO/compare/$PREV...$GITHUB_SHA" \
+            --jq '.commits[] | "\(.sha[0:7])\t\(.commit.message | split("\n")[0])"' \
+            > /tmp/commits.tsv || true
+
+          {
+            echo "### 主要更新（相对 \`$PREV\`）"
+            echo ""
+            if [ -s /tmp/commits.tsv ]; then
+              while IFS=$'\t' read -r sha subject; do
+                [ -n "$sha" ] || continue
+                echo "- \`$sha\` $subject"
+              done < /tmp/commits.tsv
+            else
+              echo "- 仅重新构建，包内容与 \`$PREV\` 相同"
+            fi
+            echo ""
+          } > /tmp/changes.md
+          cat /tmp/changes.md
+
       - name: Build release notes
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
           {
             echo "## luci-app-homeproxy (patched) · noarch"
             echo ""
+            if [ -n "${NOTES:-}" ]; then
+              printf '%s\n\n' "$NOTES"
+            fi
+            if [ -s /tmp/changes.md ]; then
+              cat /tmp/changes.md
+            fi
             echo "- **版本:** \`$VERSION\`"
             echo "- **对应提交:** \`${GITHUB_SHA}\`"
             echo "- **包架构:** \`noarch\`（apk）/ \`all\`（ipk），源自 \`LUCI_PKGARCH:=all\`，一个包通吃 x86_64 / aarch64 / 其它架构"
