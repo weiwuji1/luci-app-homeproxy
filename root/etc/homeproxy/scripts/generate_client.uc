@@ -385,6 +385,37 @@ function generate_outbound(node) {
 	return outbound;
 }
 
+/* 追加出站/端点并返回它。节点缺失或为空时 generate_* 返回 null，
+   直接对 push 后的元素取属性会让整份配置生成失败（服务直接起不来），这里统一兜住。 */
+function push_outbound(node) {
+	const out = generate_outbound(node);
+
+	if (!out) {
+		warn(`跳过无效出站：节点 ${node['.name'] ?? '?'} 缺失或为空\n`);
+		return null;
+	}
+
+	push(config.outbounds, out);
+	return out;
+}
+
+function push_endpoint(node) {
+	const ep = generate_endpoint(node);
+
+	if (!ep) {
+		warn(`跳过无效端点：节点 ${node['.name'] ?? '?'} 缺失或为空\n`);
+		return null;
+	}
+
+	push(config.endpoints, ep);
+	return ep;
+}
+
+/* 过滤掉已被删除的 urltest 成员，避免 urltest 引用不存在的出站 */
+function valid_urltest_members(list) {
+	return filter(list || [], (k) => !isEmpty(uci.get_all(uciconfig, k) || {}));
+}
+
 function get_outbound(cfg) {
 	if (isEmpty(cfg))
 		return null;
@@ -412,6 +443,22 @@ function get_outbound(cfg) {
 				return 'cfg-' + node + '-out';
 		}
 	}
+}
+
+/* 判断 routing 规则里的 outbound 引用是否仍能落到真实出站：
+   direct-out / block-out 永远可用；其余必须是“已启用、且其 node 仍存在”的 routing_node。
+   订阅更新删掉节点时不会清理 routing 引用，悬空引用会让 generate_outbound() 返回 null，
+   随后对 null 取属性会让整份配置生成失败（服务直接起不来）。 */
+function isOutboundRefValid(ref) {
+	if (isEmpty(ref) || ref === 'direct-out' || ref === 'block-out')
+		return true;
+
+	const rn = uci.get_all(uciconfig, ref) || {};
+
+	if (isEmpty(rn) || rn.enabled !== '1' || isEmpty(rn.node))
+		return false;
+
+	return (rn.node === 'urltest') || !isEmpty(uci.get_all(uciconfig, rn.node) || {});
 }
 
 function get_resolver(cfg) {
@@ -711,21 +758,17 @@ if (!isEmpty(main_node)) {
 		push(config.outbounds, {
 			type: 'urltest',
 			tag: 'main-out',
-			outbounds: map(main_urltest_nodes, (k) => `cfg-${k}-out`),
+			outbounds: map(valid_urltest_members(main_urltest_nodes), (k) => `cfg-${k}-out`),
 			interval: strToTime(main_urltest_interval),
 			tolerance: strToInt(main_urltest_tolerance),
 			idle_timeout: (strToInt(main_urltest_interval) > 1800) ? `${main_urltest_interval * 2}s` : null,
 		});
-		urltest_nodes = main_urltest_nodes;
+		urltest_nodes = valid_urltest_members(main_urltest_nodes);
 	} else {
 		const main_node_cfg = uci.get_all(uciconfig, main_node) || {};
-		if (main_node_cfg.type === 'wireguard') {
-			push(config.endpoints, generate_endpoint(main_node_cfg));
-			config.endpoints[length(config.endpoints)-1].tag = 'main-out';
-		} else {
-			push(config.outbounds, generate_outbound(main_node_cfg));
-			config.outbounds[length(config.outbounds)-1].tag = 'main-out';
-		}
+		const main_out = (main_node_cfg.type === 'wireguard') ? push_endpoint(main_node_cfg) : push_outbound(main_node_cfg);
+		if (main_out)
+			main_out.tag = 'main-out';
 	}
 
 	if (main_udp_node === 'urltest') {
@@ -736,32 +779,24 @@ if (!isEmpty(main_node)) {
 		push(config.outbounds, {
 			type: 'urltest',
 			tag: 'main-udp-out',
-			outbounds: map(main_udp_urltest_nodes, (k) => `cfg-${k}-out`),
+			outbounds: map(valid_urltest_members(main_udp_urltest_nodes), (k) => `cfg-${k}-out`),
 			interval: strToTime(main_udp_urltest_interval),
 			tolerance: strToInt(main_udp_urltest_tolerance),
 			idle_timeout: (strToInt(main_udp_urltest_interval) > 1800) ? `${main_udp_urltest_interval * 2}s` : null,
 		});
-		urltest_nodes = [...urltest_nodes, ...filter(main_udp_urltest_nodes, (l) => !~index(urltest_nodes, l))];
+		urltest_nodes = [...urltest_nodes, ...filter(valid_urltest_members(main_udp_urltest_nodes), (l) => !~index(urltest_nodes, l))];
 	} else if (dedicated_udp_node) {
 		const main_udp_node_cfg = uci.get_all(uciconfig, main_udp_node) || {};
-		if (main_udp_node_cfg.type === 'wireguard') {
-			push(config.endpoints, generate_endpoint(main_udp_node_cfg));
-			config.endpoints[length(config.endpoints)-1].tag = 'main-udp-out';
-		} else {
-			push(config.outbounds, generate_outbound(main_udp_node_cfg));
-			config.outbounds[length(config.outbounds)-1].tag = 'main-udp-out';
-		}
+		const main_udp_out = (main_udp_node_cfg.type === 'wireguard') ? push_endpoint(main_udp_node_cfg) : push_outbound(main_udp_node_cfg);
+		if (main_udp_out)
+			main_udp_out.tag = 'main-udp-out';
 	}
 
 	for (let i in urltest_nodes) {
 		const urltest_node = uci.get_all(uciconfig, i) || {};
-		if (urltest_node.type === 'wireguard') {
-			push(config.endpoints, generate_endpoint(urltest_node));
-			config.endpoints[length(config.endpoints)-1].tag = 'cfg-' + i + '-out';
-		} else {
-			push(config.outbounds, generate_outbound(urltest_node));
-			config.outbounds[length(config.outbounds)-1].tag = 'cfg-' + i + '-out';
-		}
+		const out = (urltest_node.type === 'wireguard') ? push_endpoint(urltest_node) : push_outbound(urltest_node);
+		if (out)
+			out.tag = 'cfg-' + i + '-out';
 	}
 } else if (!isEmpty(default_outbound)) {
 	let urltest_nodes = [],
@@ -771,39 +806,39 @@ if (!isEmpty(main_node)) {
 		if (cfg.enabled !== '1')
 			return;
 
+		/* 节点已被订阅更新删除时跳过该路由，否则后面会对 null 取属性 */
+		if (!isOutboundRefValid(cfg['.name'])) {
+			warn(`跳过悬空的自定义路由 ${cfg['.name']}：节点 ${cfg.node} 不存在\n`);
+			return;
+		}
+
 		if (cfg.node === 'urltest') {
 			push(config.outbounds, {
 				type: 'urltest',
 				tag: 'cfg-' + cfg['.name'] + '-out',
-				outbounds: map(cfg.urltest_nodes, (k) => `cfg-${k}-out`),
+				outbounds: map(valid_urltest_members(cfg.urltest_nodes), (k) => `cfg-${k}-out`),
 				url: cfg.urltest_url,
 				interval: strToTime(cfg.urltest_interval),
 				tolerance: strToInt(cfg.urltest_tolerance),
 				idle_timeout: strToTime(cfg.urltest_idle_timeout),
 				interrupt_exist_connections: strToBool(cfg.urltest_interrupt_exist_connections)
 			});
-			urltest_nodes = [...urltest_nodes, ...filter(cfg.urltest_nodes, (l) => !~index(urltest_nodes, l))];
+			urltest_nodes = [...urltest_nodes, ...filter(valid_urltest_members(cfg.urltest_nodes), (l) => !~index(urltest_nodes, l))];
 		} else {
 			const outbound = uci.get_all(uciconfig, cfg.node) || {};
-			if (outbound.type === 'wireguard') {
-				push(config.endpoints, generate_endpoint(outbound));
-				config.endpoints[length(config.endpoints)-1].bind_interface = cfg.bind_interface;
-				config.endpoints[length(config.endpoints)-1].detour = get_outbound(cfg.outbound);
-				if (cfg.domain_resolver)
-					config.endpoints[length(config.endpoints)-1].domain_resolver = {
-						server: get_resolver(cfg.domain_resolver),
-						strategy: cfg.domain_strategy
-					};
-			} else {
-				push(config.outbounds, generate_outbound(outbound));
-				config.outbounds[length(config.outbounds)-1].bind_interface = cfg.bind_interface;
-				config.outbounds[length(config.outbounds)-1].detour = get_outbound(cfg.outbound);
-				if (cfg.domain_resolver)
-					config.outbounds[length(config.outbounds)-1].domain_resolver = {
-						server: get_resolver(cfg.domain_resolver),
-						strategy: cfg.domain_strategy
-					};
-			}
+			const node_out = (outbound.type === 'wireguard') ? push_endpoint(outbound) : push_outbound(outbound);
+
+			if (!node_out)
+				return null;
+
+			node_out.bind_interface = cfg.bind_interface;
+			node_out.detour = get_outbound(cfg.outbound);
+			if (cfg.domain_resolver)
+				node_out.domain_resolver = {
+					server: get_resolver(cfg.domain_resolver),
+					strategy: cfg.domain_strategy
+				};
+
 			push(routing_nodes, cfg.node);
 		}
 	});
@@ -811,9 +846,9 @@ if (!isEmpty(main_node)) {
 	for (let i in filter(urltest_nodes, (l) => !~index(routing_nodes, l))) {
 		const urltest_node = uci.get_all(uciconfig, i) || {};
 		if (urltest_node.type === 'wireguard')
-			push(config.endpoints, generate_endpoint(urltest_node));
+			push_endpoint(urltest_node);
 		else
-			push(config.outbounds, generate_outbound(urltest_node));
+			push_outbound(urltest_node);
 	}
 }
 
@@ -932,6 +967,17 @@ if (!isEmpty(main_node)) {
 		if (cfg.enabled !== '1')
 			return null;
 
+		/* 目标路由/节点被删除或停用时：route 规则整条跳过（否则会引用不存在的出站），
+		   其它动作不使用 outbound，清空即可 */
+		let outbound = cfg.outbound;
+		if (!isOutboundRefValid(outbound)) {
+			if ((cfg.action || 'route') === 'route') {
+				warn(`跳过失效的分流规则 ${cfg['.name']}：出站 ${outbound} 不可用\n`);
+				return null;
+			}
+			outbound = null;
+		}
+
 		push(config.route.rules, {
 			ip_version: strToInt(cfg.ip_version),
 			protocol: cfg.protocol,
@@ -956,7 +1002,7 @@ if (!isEmpty(main_node)) {
 			rule_set_ip_cidr_match_source: strToBool(cfg.rule_set_ip_cidr_match_source),
 			invert: strToBool(cfg.invert),
 			action: cfg.action,
-			outbound: get_outbound(cfg.outbound),
+			outbound: get_outbound(outbound),
 			override_address: cfg.override_address,
 			override_port: strToInt(cfg.override_port),
 			udp_disable_domain_unmapping: strToBool(cfg.udp_disable_domain_unmapping),
